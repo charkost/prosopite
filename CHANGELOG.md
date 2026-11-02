@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Add `Prosopite.record_query`, `Prosopite.register_adapter` and `Prosopite.scan_data`, for extensions that report the N+1 queries of other sources than Active Record
+
 ## 2.5.1 (2026-12-13)
 
 - Show the GraphQL field of N+1 queries with graphql-ruby 2.3.11+, e.g. `Post.author`, in notifications and as `:graphql_field` in structured ones. Fields resolved by graphql-ruby itself, in fibers with `GraphQL::Dataloader`, had an empty call stack and nothing to tell where the N+1 was (#107)
