@@ -1,6 +1,19 @@
 require 'test_helper'
 
 class TestQuerySources < Minitest::Test
+  NUMBERS = ->(query) { query.gsub(/\d+/, '?') }
+
+  def setup
+    # Other tests leave it on
+    Prosopite.raise = false
+    Prosopite.register_adapter('Cache', fingerprint: NUMBERS)
+    Prosopite.register_adapter('Search', fingerprint: NUMBERS)
+  end
+
+  def teardown
+    Prosopite.instance_variable_get(:@adapters).clear
+  end
+
   def test_queries_from_the_same_call_stack
     Prosopite.backtrace_cleaner = ActiveSupport::BacktraceCleaner.new
 
@@ -26,23 +39,20 @@ class TestQuerySources < Minitest::Test
 
     assert_equal ['GET user'], n_plus_ones.map { |n| n[:fingerprint] }
     assert_equal 3, n_plus_ones.first[:queries].size
-  ensure
-    unregister_adapter('Cache')
   end
 
-  def test_the_fingerprint_of_a_registered_adapter_is_only_for_its_queries
+  def test_the_fingerprint_of_an_adapter_is_only_for_its_queries
     Prosopite.register_adapter('Cache', fingerprint: ->(_query) { 'cache' })
+    Prosopite.register_adapter('Search', fingerprint: ->(_query) { 'search' })
     create_list(:chair, 2).each { |c| create(:leg, chair: c) }
 
     n_plus_ones = Prosopite.n_plus_one_queries do
-      2.times { |i| Prosopite.record_query("GET user:#{i}", adapter: 'Search') }
+      %w[Cache Search].each { |adapter| 2.times { |i| Prosopite.record_query("GET user:#{i}", adapter: adapter) } }
       Chair.last(2).each { |c| c.legs.first }
     end
 
-    assert_equal ['get user:?', 'select "legs".* from "legs" where "legs"."chair_id" = ? order by "legs"."id" limit ?'],
+    assert_equal ['cache', 'search', 'select "legs".* from "legs" where "legs"."chair_id" = ? order by "legs"."id" limit ?'],
                  n_plus_ones.map { |n| n[:fingerprint] }
-  ensure
-    unregister_adapter('Cache')
   end
 
   def test_adapter_with_the_name_of_a_database_adapter
@@ -59,20 +69,17 @@ class TestQuerySources < Minitest::Test
     assert_match(/\Aselect "legs"/, n_plus_ones.first[:fingerprint])
     assert_match(/\AChair\.includes\(:legs\)/, n_plus_ones.first[:fixes].first)
     refute n_plus_ones.first.key?(:adapter)
-  ensure
-    unregister_adapter(name)
   end
 
-  def test_the_fingerprint_without_a_registered_adapter
+  def test_fingerprint_of_an_extension_for_sql_is_not_for_recorded_queries
     fingerprint = Prosopite.singleton_class.instance_method(:fingerprint)
-    # Neither the fingerprint of a database with a name like the adapter's, nor of an extension
     Prosopite.singleton_class.define_method(:fingerprint) { |_query| raise 'only for SQL' }
 
     n_plus_ones = Prosopite.n_plus_one_queries do
-      2.times { |i| Prosopite.record_query("GET /users?id=eq.#{i}&name='a#{i}'", adapter: 'PostgREST') }
+      2.times { |i| Prosopite.record_query("GET user:#{i}", adapter: 'Cache') }
     end
 
-    assert_equal ['get /users?id=eq?&name=?'], n_plus_ones.map { |n| n[:fingerprint] }
+    assert_equal ['GET user:?'], n_plus_ones.map { |n| n[:fingerprint] }
   ensure
     Prosopite.singleton_class.define_method(:fingerprint, fingerprint)
   end
@@ -85,8 +92,6 @@ class TestQuerySources < Minitest::Test
     end
 
     assert_equal ['get'], n_plus_ones.map { |n| n[:fingerprint] }
-  ensure
-    unregister_adapter('Cache')
   end
 
   def test_fingerprint_that_fails_raises_its_error
@@ -99,8 +104,6 @@ class TestQuerySources < Minitest::Test
     end
 
     assert_equal 'boom', error.message
-  ensure
-    unregister_adapter('Cache')
   end
 
   def test_registering_an_adapter_again_replaces_it
@@ -112,19 +115,31 @@ class TestQuerySources < Minitest::Test
     end
 
     assert_equal ['second'], n_plus_ones.map { |n| n[:fingerprint] }
-  ensure
-    unregister_adapter('Cache')
   end
 
-  def test_arguments_of_the_wrong_type
-    assert_raises(ArgumentError) { Prosopite.register_adapter(:cache, fingerprint: ->(query) { query }) }
-    assert_raises(ArgumentError) { Prosopite.register_adapter('Cache', fingerprint: nil) }
-    assert_raises(ArgumentError) { Prosopite.register_adapter('Cache', fingerprint: ->(query) { query }, fixes: 'MGET') }
-    refute Prosopite.instance_variable_get(:@adapters).key?('Cache')
+  def test_adapters_of_the_wrong_type
+    assert_raises(ArgumentError) { Prosopite.register_adapter(:memory, fingerprint: NUMBERS) }
+    assert_raises(ArgumentError) { Prosopite.register_adapter('Memory', fingerprint: nil) }
+    assert_raises(ArgumentError) { Prosopite.register_adapter('Memory', fingerprint: NUMBERS, fixes: 'MGET') }
 
-    # Outside a scan too, so that they don't depend on what is scanned
+    refute Prosopite.instance_variable_get(:@adapters).key?('Memory')
+  end
+
+  # Outside a scan too, so that the errors don't depend on what is scanned
+  def test_queries_that_can_not_be_recorded
     assert_raises(ArgumentError) { Prosopite.record_query({ get: 1 }, adapter: 'Cache') }
-    assert_raises(ArgumentError) { Prosopite.record_query('GET user:1', adapter: :cache) }
+    assert_raises(ArgumentError) { Prosopite.record_query('GET user:1', adapter: :Cache) }
+    assert_raises(TypeError) { Prosopite.record_query('GET user:1', adapter: 'Cache', duration_ms: nil) }
+    assert_raises(ArgumentError) { Prosopite.record_query('GET user:1', adapter: 'Cache', duration_ms: 'fast') }
+
+    error = assert_raises(ArgumentError) { Prosopite.record_query('GET user:1', adapter: 'Memory') }
+    assert_match(/Prosopite\.register_adapter/, error.message)
+  end
+
+  def test_only_queries_of_the_call_stack_of_the_caller
+    assert_raises(ArgumentError) { Prosopite.record_query('GET user:1', adapter: 'Cache', location_key: 'user') }
+    assert_raises(ArgumentError) { Prosopite.record_query('GET user:1', adapter: 'Cache', call_stack: caller_locations) }
+    refute_respond_to Prosopite, :scan_data
   end
 
   def test_the_fixes_of_a_registered_adapter
@@ -139,12 +154,10 @@ class TestQuerySources < Minitest::Test
     end
 
     assert_equal ['MGET user:0 user:1'], n_plus_ones.first[:fixes]
-  ensure
-    unregister_adapter('Cache')
   end
 
   def test_fixes_that_are_not_an_array_of_strings
-    { 'MGET' => ['MGET'], nil => [], [:mget, 1] => %w[mget 1] }.each do |returned, fixes|
+    { 'MGET' => ['MGET'], nil => [], [:mget, nil, 1] => %w[mget 1] }.each do |returned, fixes|
       Prosopite.register_adapter('Cache', fingerprint: ->(query) { query }, fixes: ->(_queries) { returned })
 
       notification = Prosopite.n_plus_one_queries do
@@ -154,8 +167,6 @@ class TestQuerySources < Minitest::Test
       assert_equal fixes, notification[:fixes]
       assert Prosopite.notification_message(notification)
     end
-  ensure
-    unregister_adapter('Cache')
   end
 
   def test_fixes_of_a_registered_adapter_when_fixes_are_off
@@ -169,21 +180,15 @@ class TestQuerySources < Minitest::Test
     assert_empty n_plus_ones.first[:fixes]
   ensure
     Prosopite.suggest_fixes = nil
-    unregister_adapter('Cache')
   end
 
   def test_no_fixes_without_the_ones_of_a_registered_adapter
-    Prosopite.register_adapter('Cache', fingerprint: ->(query) { query })
-
     # A query that an association of the models runs too
     n_plus_ones = Prosopite.n_plus_one_queries do
-      2.times { Prosopite.record_query('SELECT "legs".* FROM "legs" WHERE "legs"."chair_id" = 1', adapter: 'Cache') }
-      2.times { Prosopite.record_query('SELECT "legs".* FROM "legs" WHERE "legs"."chair_id" = 1', adapter: 'Warehouse') }
+      2.times { Prosopite.record_query('SELECT "legs".* FROM "legs" WHERE "legs"."chair_id" = 1', adapter: 'Search') }
     end
 
-    assert_equal [[], []], n_plus_ones.map { |n| n[:fixes] }
-  ensure
-    unregister_adapter('Cache')
+    assert_equal [[]], n_plus_ones.map { |n| n[:fixes] }
   end
 
   def test_queries_of_other_sources_are_not_where_records_are_loaded
@@ -192,7 +197,7 @@ class TestQuerySources < Minitest::Test
 
     notification = Prosopite.n_plus_one_queries do
       chairs = Chair.last(2); @line = __LINE__
-      Prosopite.record_query('SELECT * FROM chairs', adapter: 'Warehouse')
+      Prosopite.record_query('SELECT * FROM chairs', adapter: 'Search')
       chairs.each { |c| c.legs.first }
     end.first
 
@@ -208,19 +213,39 @@ class TestQuerySources < Minitest::Test
     Prosopite.backtrace_cleaner = ActiveSupport::BacktraceCleaner.new
     Prosopite.todo_file = todo_file
     Prosopite.record_todo = true
-    n_plus_one = -> { scan { 2.times { |i| Prosopite.record_query("GET user:#{i}", adapter: 'Cache') } } }
+    n_plus_one = ->(adapter) { scan { 2.times { |i| Prosopite.record_query("GET user:#{i}", adapter: adapter) } } }
 
-    assert_equal [], n_plus_one.call
+    assert_equal [], n_plus_one.call('Cache')
+    assert_equal [], n_plus_one.call('Cache')
     Prosopite.record_todo = false
 
-    entry = YAML.safe_load(File.read(todo_file)).first
-    assert_equal ['get user:?', 'GET user:0'], entry.values_at('fingerprint', 'query')
-    assert entry['location'].end_with?('test/test_query_sources.rb')
-    assert_equal [], n_plus_one.call
+    entries = YAML.safe_load(File.read(todo_file))
+    assert_equal [['GET user:?', 'GET user:0', 'Cache']], entries.map { |e| e.values_at('fingerprint', 'query', 'adapter') }
+    assert entries.first['location'].end_with?('test/test_query_sources.rb')
+    assert_equal [], n_plus_one.call('Cache')
+    # Not the same queries of another adapter from the same file
+    assert_equal ['Search'], n_plus_one.call('Search').map { |n| n[:adapter] }
   ensure
     Prosopite.todo_file = nil
     Prosopite.record_todo = nil
     Prosopite.backtrace_cleaner = nil
+    FileUtils.rm_f(todo_file)
+  end
+
+  def test_todo_entries_of_sql_queries_have_no_adapter
+    todo_file = File.expand_path('../tmp/prosopite_sources_todo.yml', __dir__)
+    FileUtils.mkdir_p(File.dirname(todo_file))
+    FileUtils.rm_f(todo_file)
+    Prosopite.todo_file = todo_file
+    Prosopite.record_todo = true
+    create_list(:chair, 2).each { |c| create(:leg, chair: c) }
+
+    scan { Chair.last(2).each { |c| c.legs.first } }
+
+    assert_equal [%w[fingerprint location query]], YAML.safe_load(File.read(todo_file)).map(&:keys)
+  ensure
+    Prosopite.todo_file = nil
+    Prosopite.record_todo = nil
     FileUtils.rm_f(todo_file)
   end
 
@@ -253,8 +278,6 @@ class TestQuerySources < Minitest::Test
 
     assert_equal 1, n_plus_ones.size
     assert_empty n_plus_ones.first[:fixes]
-  ensure
-    unregister_adapter('Cache')
   end
 
   def test_where_records_are_loaded_after_many_single_queries
@@ -263,7 +286,10 @@ class TestQuerySources < Minitest::Test
 
     notification = Prosopite.n_plus_one_queries do
       # Single queries of as many locations as the call stacks that are kept
-      Prosopite::MAX_SINGLE_CALLERS.times { |i| Prosopite.record_query("GET user:#{i}", adapter: "Cache #{i}") }
+      Prosopite::MAX_SINGLE_CALLERS.times do |i|
+        Prosopite.register_adapter("Cache #{i}", fingerprint: NUMBERS)
+        Prosopite.record_query("GET user:#{i}", adapter: "Cache #{i}")
+      end
       chairs = Chair.last(2); @line = __LINE__
       chairs.each { |c| c.legs.first }
     end.first
@@ -302,13 +328,6 @@ class TestQuerySources < Minitest::Test
     Prosopite.ignore_queries = nil
   end
 
-  def test_no_options_to_count_queries_of_different_call_stacks_together
-    Prosopite.n_plus_one_queries do
-      assert_raises(ArgumentError) { Prosopite.record_query('GET user:1', adapter: 'Cache', location_key: 'user') }
-    end
-    refute_respond_to Prosopite, :scan_data
-  end
-
   def test_outside_a_scan
     assert_equal false, Prosopite.record_query('GET user:1', adapter: 'Cache')
   end
@@ -335,18 +354,56 @@ class TestQuerySources < Minitest::Test
     Prosopite.ignore_queries = nil
   end
 
-  def test_the_duration_and_call_stack_of_the_source
-    Prosopite.backtrace_cleaner = ActiveSupport::BacktraceCleaner.new
-    call_stack = caller_locations
-
+  def test_durations
     n_plus_ones = Prosopite.n_plus_one_queries do
-      2.times { |i| Prosopite.record_query("GET user:#{i}", adapter: 'Cache', duration_ms: 1.5, call_stack: call_stack) }
+      [1.5, 2].each { |duration| Prosopite.record_query('GET user:1', adapter: 'Cache', duration_ms: duration) }
     end
 
-    assert_equal 3.0, n_plus_ones.first[:duration_ms]
-    refute n_plus_ones.first[:call_stack].any? { |f| f.include?('test_query_sources.rb') }
+    assert_equal [3.5], n_plus_ones.map { |n| n[:duration_ms] }
+  end
+
+  def test_message_shows_the_adapter
+    notification = Prosopite.n_plus_one_queries do
+      2.times { Prosopite.record_query('GET user:1', adapter: 'Cache', duration_ms: 1) }
+    end.first
+
+    assert Prosopite.notification_message(notification).start_with?("N+1 queries detected (Cache, 2.0ms):\n  GET user:1\n")
+  end
+
+  # Fingerprints, messages and reports need text
+  def test_queries_that_are_not_valid_text
+    json_report = File.expand_path('../tmp/prosopite_sources_report.jsonl', __dir__)
+    FileUtils.mkdir_p(File.dirname(json_report))
+    FileUtils.rm_f(json_report)
+    Prosopite.json_report = json_report
+    Prosopite.ignore_queries = [/ignored/]
+
+    notifications = scan do
+      2.times { |i| Prosopite.record_query("GET \xFF:#{i}", adapter: 'Cache') }
+      2.times { |i| Prosopite.record_query("GET \xFF:#{i}".b, adapter: 'Cache') }
+      2.times { |i| Prosopite.record_query("GET ü:#{i}".encode(Encoding::UTF_16LE), adapter: 'Cache') }
+      2.times { |i| Prosopite.record_query("GET user:#{i}".b, adapter: 'Cache') }
+    end
+
+    assert_equal [["GET \uFFFD:0", "GET \uFFFD:1"], ["GET \uFFFD:0", "GET \uFFFD:1"], ['GET ü:0', 'GET ü:1'], ['GET user:0', 'GET user:1']],
+                 notifications.map { |n| n[:queries] }
+    assert_equal ["GET \uFFFD:?", "GET \uFFFD:?", 'GET ü:?', 'GET user:?'], notifications.map { |n| n[:fingerprint] }
+    assert_equal 4, File.readlines(json_report).size
+    assert_includes Prosopite.notification_message(notifications.first.merge(context: 'ü')), "GET \uFFFD:0"
   ensure
-    Prosopite.backtrace_cleaner = nil
+    Prosopite.json_report = nil
+    Prosopite.ignore_queries = nil
+    FileUtils.rm_f(json_report)
+  end
+
+  def test_queries_in_a_fiber_of_the_scan
+    skip 'Fiber storage needs Ruby 3.2+' unless Prosopite::FIBER_STORAGE
+
+    n_plus_ones = Prosopite.n_plus_one_queries do
+      2.times { |i| Fiber.new { Prosopite.record_query("GET user:#{i}", adapter: 'Cache') }.resume }
+    end
+
+    assert_equal 1, n_plus_ones.size
   end
 
   private
@@ -355,9 +412,5 @@ class TestQuerySources < Minitest::Test
     Prosopite.scan
     block.call
     Prosopite.finish
-  end
-
-  def unregister_adapter(name)
-    Prosopite.instance_variable_get(:@adapters).delete(name)
   end
 end

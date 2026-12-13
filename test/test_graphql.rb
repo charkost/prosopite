@@ -97,6 +97,9 @@ class TestGraphql < Minitest::Test
   TODO_FILE = File.expand_path('../tmp/prosopite_graphql_todo.yml', __dir__)
 
   def setup
+    # Other tests leave it on
+    Prosopite.raise = false
+    Prosopite.register_adapter('Cache', fingerprint: ->(query) { query.gsub(/\d+/, '?') })
     FileUtils.mkdir_p(File.dirname(TODO_FILE))
     FileUtils.rm_f(TODO_FILE)
     # Only the frames of the application, which this file stands for
@@ -117,6 +120,7 @@ class TestGraphql < Minitest::Test
     Prosopite.raise = nil
     FileUtils.rm_f(TODO_FILE)
     [Post, Comment, Author].each(&:delete_all)
+    Prosopite.instance_variable_get(:@adapters).clear
   end
 
   def test_fields_that_run_the_same_queries_are_different_n_plus_ones

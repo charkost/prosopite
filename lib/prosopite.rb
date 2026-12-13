@@ -22,6 +22,10 @@ module Prosopite
     # the ones you fix, or delete this file and record it again with Prosopite.record_todo.
   YAML
 
+  # What tells the entries of the todo file apart. Only the N+1 queries that extensions
+  # record have an adapter.
+  TODO_KEYS = %w[fingerprint location adapter].freeze
+
   class NPlusOneQueriesError < StandardError; end
 
   # An Active Support subscriber that pauses scans during its event, see Prosopite.pause_during
@@ -368,6 +372,8 @@ module Prosopite
       duration_ms = notification[:duration_ms]
 
       details = []
+      # Of the queries that extensions record
+      details << notification[:adapter] if notification[:adapter]
       details << "#{queries.count} queries" if @display_query_count
       details << "#{duration_ms.round(1)}ms"
 
@@ -447,19 +453,25 @@ module Prosopite
     end
 
     # Records a query of another source than Active Record, e.g. a cache, a search engine
-    # or an HTTP API, in the running scan, with the name of an adapter for such queries.
-    # Like SQL queries, the ones with the same fingerprint run from the same call stack
-    # are N+1 queries. Returns whether the query was recorded, which it isn't outside a
-    # scan, during a pause or when it's ignored.
-    def record_query(query, adapter:, duration_ms: 0.0, call_stack: nil)
-      unless query.is_a?(String) && adapter.is_a?(String)
-        raise ArgumentError, "The query and the adapter must be strings, not #{query.class} and #{adapter.class}"
+    # or an HTTP API, in the running scan, with the name of the adapter registered for such
+    # queries. Like SQL queries, the ones with the same fingerprint run from the same call
+    # stack are N+1 queries. Returns whether the query was recorded, which it isn't outside
+    # a scan, during a pause or when it's ignored.
+    def record_query(query, adapter:, duration_ms: 0.0)
+      # Before anything else, so that the errors don't depend on what is scanned
+      raise ArgumentError, "The query must be a string, not #{query.class}" unless query.is_a?(String)
+      unless @adapters.key?(adapter)
+        raise ArgumentError, "No adapter #{adapter.inspect}: register it with Prosopite.register_adapter first"
       end
 
+      duration_ms = Float(duration_ms)
       state = scanning_state
-      return false if state.nil? || ignore_query?(query)
+      return false unless state
 
-      call_stack ||= caller_locations(1)
+      query = text(query)
+      return false if ignore_query?(query)
+
+      call_stack = caller_locations(1)
       field = graphql_field
       # Like the queries on different databases, the ones of different adapters aren't merged
       location_key = stack_location_key(adapter, field, call_stack)
@@ -469,10 +481,10 @@ module Prosopite
       true
     end
 
-    # Sets how the queries recorded with the adapter of this name are fingerprinted, with a
-    # callable that takes a query, and optionally the fixes suggested for their N+1 queries,
-    # with a callable that takes the queries of an N+1 and returns an array of strings.
-    # Without one, they get the fingerprint that replaces numbers and quoted strings.
+    # Registers the adapter of this name for the queries of a source, with how to
+    # fingerprint them, a callable that takes a query, and optionally the fixes to suggest
+    # for their N+1 queries, a callable that takes the queries of an N+1 and returns an
+    # array of strings. Registering it again replaces it.
     def register_adapter(name, fingerprint:, fixes: nil)
       unless name.is_a?(String) && fingerprint.respond_to?(:call) && (fixes.nil? || fixes.respond_to?(:call))
         raise ArgumentError, 'An adapter has a string for its name, and callables for its fingerprint and fixes'
@@ -483,6 +495,15 @@ module Prosopite
     end
 
     private
+
+    # Fingerprints, messages and reports need valid text, which the queries of other sources
+    # may not be, e.g. the binary keys of a cache
+    def text(query)
+      return query if query.ascii_only? || (query.encoding == Encoding::UTF_8 && query.valid_encoding?)
+      return query.scrub if query.encoding == Encoding::UTF_8
+
+      query.encode(Encoding::UTF_8, invalid: :replace, undef: :replace)
+    end
 
     # graphql-ruby resolves the fields without a method of their own from the same frames,
     # and in fibers with its Dataloader, where the call stack has no frames of the
@@ -625,7 +646,7 @@ module Prosopite
     def fixes(queries, location_key, adapter, loads)
       return [] unless loads && location_key
       # The queries that extensions record get the fixes of their adapter, not the ones for SQL
-      return Array(@adapters.dig(adapter, :fixes)&.call(queries)).map(&:to_s) if adapter
+      return Array(@adapters.dig(adapter, :fixes)&.call(queries)).compact.map(&:to_s) if adapter
 
       Fixes.for(queries.first, loop_table: loads.loop_table(location_key)) do |model|
         loads.at(location_key, model.table_name)
@@ -684,13 +705,14 @@ module Prosopite
     def apply_todo
       tc[:prosopite_notifications].reject! do |queries, info|
         entry = { 'fingerprint' => info[:fingerprint], 'location' => todo_location(info[:kaller], info[:field]) }
+        entry['adapter'] = info[:adapter] if info[:adapter]
 
         if @record_todo
           # Once per process, as each entry rewrites the file
-          add_todo_entry(entry.merge('query' => queries.first)) if @todo_recorded.add?(entry.values)
+          add_todo_entry(entry.merge('query' => queries.first)) if @todo_recorded.add?(entry.values_at(*TODO_KEYS))
           true
         else
-          todo_entries.include?([entry['fingerprint'], entry['location']])
+          todo_entries.include?(entry.values_at(*TODO_KEYS))
         end
       end
     end
@@ -703,7 +725,7 @@ module Prosopite
     end
 
     def todo_entries
-      @todo_entries ||= read_todo_entries(@todo_file).map { |entry| [entry['fingerprint'], entry['location']] }.to_set
+      @todo_entries ||= read_todo_entries(@todo_file).map { |entry| entry.values_at(*TODO_KEYS) }.to_set
     end
 
     def read_todo_entries(path)
@@ -715,7 +737,7 @@ module Prosopite
       File.open(@todo_file, File::RDWR | File::CREAT, 0o644) do |file|
         file.flock(File::LOCK_EX)
         entries = YAML.safe_load(file.read) || []
-        next if entries.any? { |e| e.values_at('fingerprint', 'location') == entry.values_at('fingerprint', 'location') }
+        next if entries.any? { |e| e.values_at(*TODO_KEYS) == entry.values_at(*TODO_KEYS) }
 
         entries << entry
         entries.sort_by! { |e| [e['location'].to_s, e['fingerprint'].to_s] }
@@ -764,11 +786,10 @@ module Prosopite
       end
     end
 
-    # The fingerprint of a query that an extension recorded: of its adapter, or the one that
-    # replaces numbers and quoted strings. Not of a database, whatever the name of the adapter.
+    # The fingerprint of a query that an extension recorded is the one of its adapter, not
+    # of a database, whatever the name of the adapter
     def recorded_fingerprint(query, adapter)
-      registered = @adapters[adapter]
-      registered ? registered[:fingerprint].call(query).to_s : mysql_fingerprint(query, ansi_quotes: true)
+      @adapters.fetch(adapter)[:fingerprint].call(query).to_s
     end
 
     # Fibers and threads that inherited the state, like threads created during

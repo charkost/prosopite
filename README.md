@@ -393,10 +393,19 @@ operation, so the field is where the N+1 is, in the [todo file](#adopting-prosop
 ### Other sources of queries
 
 Extensions can report the N+1 queries of other sources than Active Record too, e.g. a cache, a search engine or an
-HTTP API, by recording their queries in the running scan. Like SQL queries, the ones with the same fingerprint run
-from the same call stack are N+1 queries:
+HTTP API. They register an adapter for the queries of a source, with how to fingerprint them, and record each query
+in the running scan. Like SQL queries, the ones with the same fingerprint run from the same call stack are N+1
+queries:
 
 ```ruby
+Prosopite.register_adapter(
+  'Products API',
+  # The query without what changes between the queries of an N+1
+  fingerprint: ->(query) { query.gsub(/\d+/, '?') },
+  # Optional: the fixes to suggest for the queries of an N+1
+  fixes: ->(queries) { ["Fetch the #{queries.size} products together, with GET /products?ids=..."] }
+)
+
 module ProductsApi
   def self.get(path)
     response = connection.get(path)
@@ -404,31 +413,35 @@ module ProductsApi
     response
   end
 end
-
-# How to fingerprint the queries, and optionally the fixes to suggest for their N+1 queries
-Prosopite.register_adapter(
-  'Products API',
-  fingerprint: ->(query) { query.gsub(/\d+/, '?') },
-  fixes: ->(queries) { ["Fetch the #{queries.size} products together, with GET /products?ids=..."] }
-)
 ```
 
-`Prosopite.record_query` takes the query, as a string of text, and:
+```
+N+1 queries detected (Products API, 41.3ms):
+  GET /products/1
+  GET /products/2
+  GET /products/3
+Possible fix:
+  Fetch the 3 products together, with GET /products?ids=...
+Call stack:
+  app/models/products_api.rb:4:in 'ProductsApi.get'
+  app/views/orders/_item.html.erb:3
+```
 
-| Option         | Default      | Description                                                                |
-| -------------- | ------------ | -------------------------------------------------------------------------- |
-| `adapter:`     | required     | The name of the adapter of the queries, for their fingerprint and fixes    |
-| `duration_ms:` | `0.0`        | How long the query took, which `Prosopite.min_duration_ms` compares        |
-| `call_stack:`  | the caller's | The call stack of the query, as `Thread::Backtrace::Location`s             |
+`Prosopite.record_query` takes the query, a string, and:
+
+| Option         | Default  | Description                                                                  |
+| -------------- | -------- | ---------------------------------------------------------------------------- |
+| `adapter:`     | required | The name of a registered adapter, for the fingerprint and fixes of the query |
+| `duration_ms:` | `0.0`    | How long the query took, which `Prosopite.min_duration_ms` compares          |
 
 It respects pauses, `ignore_queries` and `ignore_location_paths`, and returns whether the query was recorded, which it
-isn't e.g. outside a scan. The N+1 queries have the name of the adapter as `:adapter` in
-[structured notifications](#structured-notifications).
+isn't e.g. outside a scan. Queries that aren't valid text, like the binary keys of a cache, are recorded with their
+invalid bytes replaced.
 
-`Prosopite.register_adapter` takes the name, a `fingerprint:` callable that takes a query, and optionally a `fixes:`
-callable that takes the queries of an N+1 and returns the fixes to suggest. Without a registered adapter, the queries
-get a fingerprint that replaces their numbers and quoted strings, and no fixes. Adapters are apart from the ones of
-databases, so their names can be the same.
+The N+1 queries have the name of their adapter as `:adapter` in
+[structured notifications](#structured-notifications) and in the todo file. Adapters are apart from the ones of
+databases, so their names can be the same. An error of a `fingerprint:` callable is raised when the scan finishes,
+while the ones of `fixes:` only leave the fixes out.
 
 ## Reports
 
