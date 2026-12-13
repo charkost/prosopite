@@ -436,12 +436,13 @@ Call stack:
 
 It respects pauses, `ignore_queries` and `ignore_location_paths`, and returns whether the query was recorded, which it
 isn't e.g. outside a scan. Queries that aren't valid UTF-8, like the binary keys of a cache, are recorded with their
-invalid bytes replaced.
+invalid bytes replaced. It raises `ArgumentError` for an adapter that isn't registered, a query that isn't a string
+or a duration that isn't a number, outside scans too.
 
 The N+1 queries have the name of their adapter as `:adapter` in
 [structured notifications](#structured-notifications) and in the todo file. Adapters are apart from the ones of
-databases, so their names can be the same. An error of a `fingerprint:` callable is raised when the scan finishes,
-while the ones of `fixes:` only leave the fixes out.
+databases, so their names can be the same, and registering a name again replaces its adapter. An error of a
+`fingerprint:` callable is raised when the scan finishes, while the ones of `fixes:` only leave the fixes out.
 
 ## Reports
 

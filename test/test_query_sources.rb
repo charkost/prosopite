@@ -470,6 +470,30 @@ class TestQuerySources < Minitest::Test
     FileUtils.rm_f(todo_file)
   end
 
+  def test_strings_of_the_caller_are_left_as_they_are
+    changed = +'GET user:1'
+    binary = "GET \xFF:1".b
+
+    n_plus_ones = Prosopite.n_plus_one_queries do
+      2.times { Prosopite.record_query(changed, adapter: 'Cache') }
+      2.times { Prosopite.record_query(binary, adapter: 'Cache') }
+      2.times { Prosopite.record_query('GET user:2'.freeze, adapter: 'Cache') }
+      changed << ' later'
+    end
+
+    assert_equal [['GET user:1'] * 2, ["GET \uFFFD:1"] * 2, ['GET user:2'] * 2], n_plus_ones.map { |n| n[:queries] }
+    assert_equal [Encoding::BINARY, "GET \xFF:1".b], [binary.encoding, binary]
+  end
+
+  def test_fingerprint_that_fails_ends_the_scan
+    Prosopite.register_adapter('Cache', fingerprint: ->(_query) { raise KeyError, 'boom' })
+
+    assert_raises(KeyError) { scan { 2.times { Prosopite.record_query('GET user:1', adapter: 'Cache') } } }
+
+    refute Prosopite.scan?
+    assert_equal false, Prosopite.record_query('GET user:1', adapter: 'Cache')
+  end
+
   def test_queries_in_other_threads_are_not_of_the_scan
     recorded = nil
 
