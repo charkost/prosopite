@@ -444,6 +444,10 @@ The N+1 queries have the name of their adapter as `:adapter` in
 databases, so their names can be the same, and registering a name again replaces its adapter. An error of a
 `fingerprint:` callable is raised when the scan finishes, while the ones of `fixes:` only leave the fixes out.
 
+As for SQL queries, the place of an N+1 in the todo file and the GitHub annotations is the first frame of your app
+in its call stack. With a wrapper in your app, like the one above, that is the wrapper for all the code that calls
+it. To have its callers as the places instead, silence the file of the wrapper in `Prosopite.backtrace_cleaner`.
+
 ## Reports
 
 ### Loggers
