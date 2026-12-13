@@ -257,7 +257,8 @@ module Prosopite
             duration_ms = state[:prosopite_query_duration][location_key]
             queries.each do |fingerprint, q|
               tc[:prosopite_notifications][q] = {
-                kaller: kaller, duration_ms: duration_ms, fingerprint: fingerprint, location_key: location_key
+                kaller: kaller, duration_ms: duration_ms, fingerprint: fingerprint, location_key: location_key,
+                field: state[:prosopite_query_field][location_key]
               }
             end
           end
@@ -383,6 +384,8 @@ module Prosopite
         end
       end
 
+      message << "GraphQL field:\n  #{notification[:graphql_field]}\n" if notification[:graphql_field]
+
       # Last, as extensions like dial read the frames after it
       message << "Call stack:\n"
       notification[:call_stack].each do |f|
@@ -421,10 +424,14 @@ module Prosopite
           pool = connection&.pool
           ignore_regexp = @ignore_location_paths_regexp
           ignored_paths = @ignored_paths
+          # graphql-ruby resolves the fields without a method of their own from the same
+          # frames, and in fibers with its Dataloader, where the call stack has no frames of
+          # the application. So the field is what tells where their queries ran.
+          field = GraphQL::Current.field if defined?(GraphQL::Current.field)
           # Queries on different databases (e.g. shards) can't be merged into one,
           # so they are kept under different location keys.
           # Calculate the location key with as few allocations as possible
-          location_key = [(pool.db_config if pool.respond_to?(:db_config))].tap do |array|
+          location_key = [(pool.db_config if pool.respond_to?(:db_config)), field].tap do |array|
             query_caller.each do |loc|
               path = loc.path
               next if ignore_regexp && ignored_paths.fetch(path) { ignored_path!(ignored_paths, ignore_regexp, path) }
@@ -438,6 +445,7 @@ module Prosopite
           state[:prosopite_query_holder][location_key] << sql
           state[:prosopite_query_duration][location_key] += (finish - start) * 1000
           state[:prosopite_query_adapter][location_key] ||= connection&.adapter_name
+          state[:prosopite_query_field][location_key] ||= field if field
 
           # Store the call stack before the count reaches 2, since an ActionController::Live
           # action can still run queries while the request thread finishes the scan. Fix
@@ -508,6 +516,7 @@ module Prosopite
         prosopite_query_caller: {},
         prosopite_query_duration: Hash.new(0.0),
         prosopite_query_adapter: {},
+        prosopite_query_field: {},
         prosopite_context: context,
         thread: Thread.current
       }
@@ -518,9 +527,9 @@ module Prosopite
 
     def build_notifications
       state = Thread.current[:prosopite_state]
-      loads = Fixes::Loads.new(state, backtrace_cleaner) if suggest_fixes?
+      loads = Fixes::Loads.new(state) { |kaller, field| app_frame(kaller, field) } if suggest_fixes?
       tc[:prosopite_notifications].map do |queries, info|
-        {
+        notification = {
           queries: queries,
           call_stack: backtrace_cleaner.clean(info[:kaller]),
           duration_ms: info[:duration_ms],
@@ -528,7 +537,23 @@ module Prosopite
           fingerprint: info[:fingerprint],
           context: state[:prosopite_context]
         }
+        # Only for the N+1 queries of GraphQL fields, with graphql-ruby
+        notification[:graphql_field] = info[:field].path if info[:field]
+        notification
       end
+    end
+
+    # The first frame of the application in the call stack of a query. For a query that ran
+    # in a GraphQL field, only the frames before the ones of graphql-ruby count, as the ones
+    # after them are of the code that ran the operation, or that runs around every field,
+    # like extensions.
+    def app_frame(kaller, field)
+      kaller = kaller.take_while { |frame| !frame.start_with?(graphql_path) } if field
+      backtrace_cleaner.clean(kaller).first
+    end
+
+    def graphql_path
+      @graphql_path ||= "#{File.dirname(GraphQL::Current.method(:field).source_location.first)}/"
     end
 
     # Computed for the N+1 queries left after the filters, as they take some time
@@ -589,7 +614,7 @@ module Prosopite
     # Ignores the N+1 queries in the todo file, or records them to it
     def apply_todo
       tc[:prosopite_notifications].reject! do |queries, info|
-        entry = { 'fingerprint' => info[:fingerprint], 'location' => todo_location(info[:kaller]) }
+        entry = { 'fingerprint' => info[:fingerprint], 'location' => todo_location(info[:kaller], info[:field]) }
 
         if @record_todo
           # Once per process, as each entry rewrites the file
@@ -601,9 +626,11 @@ module Prosopite
       end
     end
 
-    # The file of the N+1, without its line, so that unrelated changes don't affect it
-    def todo_location(kaller)
-      backtrace_cleaner.clean(kaller).first&.sub(/:\d+.*\z/, '')
+    # The file of the N+1, without its line, so that unrelated changes don't affect it, or
+    # the GraphQL field that graphql-ruby resolved without running code of the application
+    def todo_location(kaller, field)
+      frame = app_frame(kaller, field)
+      frame ? frame.sub(/:\d+.*\z/, '') : field&.path
     end
 
     def todo_entries
@@ -678,6 +705,7 @@ module Prosopite
       state[:prosopite_query_caller].clear
       state[:prosopite_query_duration].clear
       state[:prosopite_query_adapter].clear
+      state[:prosopite_query_field].clear
     end
   end
 end

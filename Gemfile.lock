@@ -57,12 +57,17 @@ GEM
     erubi (1.13.1)
     factory_bot (6.6.0)
       activesupport (>= 6.1.0)
+    fiber-storage (1.0.1)
     google-protobuf (4.36.2)
       bigdecimal
       rake (~> 13.3)
     google-protobuf (4.36.2-x86_64-linux-gnu)
       bigdecimal
       rake (~> 13.3)
+    graphql (2.6.16)
+      base64
+      fiber-storage
+      logger
     i18n (1.15.2)
       concurrent-ruby (~> 1.0)
     io-console (0.9.4)
@@ -171,6 +176,7 @@ PLATFORMS
 
 DEPENDENCIES
   factory_bot
+  graphql
   minitest
   minitest-reporters
   pg_query

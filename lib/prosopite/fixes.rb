@@ -25,7 +25,7 @@ module Prosopite
 
     class << self
       # The block returns [order, location] for where records of a model were loaded, with
-      # order telling how recent that was, to pick the associations of the records looped on.
+      # the highest order for the records looped on, to pick their associations.
       # Without such records, loop_table is the table of the last records loaded before the
       # N+1, and when no association is of it, the N+1 loops on records that no suggestion
       # fits, e.g. through a polymorphic association.
@@ -130,10 +130,12 @@ module Prosopite
     # Where the records that N+1s loop on were loaded: the last query on their table before
     # each N+1, with its order among the queries of the scan
     class Loads
-      def initialize(state, backtrace_cleaner)
+      # The block returns the frame of the application in a call stack, for a GraphQL field if any
+      def initialize(state, &app_frame)
         @holder = state[:prosopite_query_holder]
         @callers = state[:prosopite_query_caller]
-        @backtrace_cleaner = backtrace_cleaner
+        @fields = state[:prosopite_query_field]
+        @app_frame = app_frame
         # In the order of their first query. A copy, as an ActionController::Live action may
         # still be adding to them.
         @keys = @holder.keys
@@ -168,13 +170,27 @@ module Prosopite
           key = @keys[position]
           next unless @holder[key].first[LOAD, 1] == table
 
+          field = @fields[key]
           # The call stacks of single queries are kept up to a limit
           caller = @callers[key]
-          frame = caller && @backtrace_cleaner.clean(caller.map(&:to_s)).first
-          return [position, frame&.sub(/:in\b.*\z/, '')]
+          frame = caller && @app_frame.call(caller.map(&:to_s), field)
+          location = frame ? frame.sub(/:in\b.*\z/, '') : field && "the GraphQL field #{field.path}"
+          # The latest first, after the records of the type of the N+1's field
+          return [[of_type?(field, @fields[location_key]) ? 1 : 0, position], location]
         end
 
         nil
+      end
+
+      # graphql-ruby runs fields breadth-first with its Dataloader, so the last records loaded
+      # before the N+1 of a field can be of another type than the ones that it loops on, which
+      # were loaded for a field of the type that the N+1's field belongs to
+      def of_type?(load_field, field)
+        return false unless load_field && field
+
+        type = load_field.type.unwrap
+        owner = field.owner
+        type.is_a?(Module) && owner.is_a?(Module) && type <= owner
       end
     end
   end

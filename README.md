@@ -203,8 +203,8 @@ end
 
     $ PROSOPITE_RECORD_TODO=1 bin/rails test
 
-Entries match by query and file, so remove the ones of the N+1 queries you fix, or delete the file and record it
-again. The assertions above don't use the todo file.
+Entries match by query and file, or [GraphQL field](#graphql), so remove the ones of the N+1 queries you fix, or
+delete the file and record it again. The assertions above don't use the todo file.
 
 ### Jobs
 
@@ -369,6 +369,27 @@ On Ruby 3.2+, a scan also covers the fibers spawned while it runs, e.g. [Async](
 tasks, unless they start a scan of their own. The queries of `ActionController::Live` actions count towards the scan
 of their request too, while the ones of other threads don't. Pausing a scan pauses it in all of them.
 
+### GraphQL
+
+With [graphql-ruby](https://graphql-ruby.org) 2.3.11+, the N+1 queries of each field are reported on their own,
+with the field:
+
+```
+N+1 queries detected (1.2ms):
+  SELECT "authors".* FROM "authors" WHERE "authors"."id" = ? LIMIT ?
+  SELECT "authors".* FROM "authors" WHERE "authors"."id" = ? LIMIT ?
+  SELECT "authors".* FROM "authors" WHERE "authors"."id" = ? LIMIT ?
+Possible fix:
+  Post.includes(:author) where the posts are loaded, at the GraphQL field Query.posts
+GraphQL field:
+  Post.author
+Call stack:
+```
+
+A field without a method of its own, like `field :author, AuthorType`, is resolved by graphql-ruby itself, and in
+a fiber with `GraphQL::Dataloader`. Its call stack then has no frames of your app, or only the ones that ran the
+operation, so the field is where the N+1 is, in the [todo file](#adopting-prosopite-gradually) too.
+
 ## Reports
 
 ### Loggers
@@ -423,6 +444,8 @@ whether a logger is configured or not, with these keys:
 | `:fixes`       | Suggested fixes, see [Fix suggestions](#fix-suggestions)   |
 | `:fingerprint` | The fingerprint of the queries                             |
 | `:context`     | The context passed to `Prosopite.scan`, if any             |
+
+The N+1 queries of [GraphQL](#graphql) fields also have `:graphql_field`, e.g. `Post.author`.
 
 For example, to log them as JSON for Datadog, the ELK stack or similar:
 
