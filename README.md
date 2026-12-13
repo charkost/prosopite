@@ -389,6 +389,7 @@ Call stack:
 A field without a method of its own, like `field :author, AuthorType`, is resolved by graphql-ruby itself, and in
 a fiber with `GraphQL::Dataloader`. Its call stack then has no frames of your app, or only the ones that ran the
 operation, so the field is where the N+1 is, in the [todo file](#adopting-prosopite-gradually) too.
+
 ### Other sources of queries
 
 Extensions can report the N+1 queries of other sources than Active Record too, e.g. a cache, a search engine or an
@@ -414,17 +415,14 @@ Prosopite.register_adapter(
 
 `Prosopite.record_query` takes:
 
-| Option          | Default        | Description                                                                    |
-| --------------- | -------------- | ------------------------------------------------------------------------------ |
-| `adapter:`      | required       | The source of the query, which selects its fingerprint and fixes               |
-| `location_key:` | the call stack | Count together the queries with this key, from any call stack, instead         |
-| `duration_ms:`  | `0.0`          | How long the query took                                                        |
-| `call_stack:`   | the caller's   | The call stack of the query, as `Thread::Backtrace::Location`s                 |
+| Option         | Default      | Description                                                      |
+| -------------- | ------------ | ---------------------------------------------------------------- |
+| `adapter:`     | required     | The name of the source, which selects its fingerprint and fixes  |
+| `duration_ms:` | `0.0`        | How long the query took                                          |
+| `call_stack:`  | the caller's | The call stack of the query, as `Thread::Backtrace::Location`s   |
 
-It respects pauses, `ignore_queries` and `ignore_location_paths`, and returns the location key of the query, or `nil`
-when it isn't recorded, e.g. outside a scan. Without a registered adapter, the queries get the fingerprint of SQL
-queries. An extension can keep data for the running scan in `Prosopite.scan_data(namespace)`, e.g. with its adapter
-name: a hash of its own that's emptied when the scan ends, and `nil` while no scan is running.
+It respects pauses, `ignore_queries` and `ignore_location_paths`, and returns whether the query was recorded, which it
+isn't e.g. outside a scan. Without a registered adapter, the queries get the fingerprint of SQL queries.
 
 ## Reports
 

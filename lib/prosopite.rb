@@ -425,10 +425,7 @@ module Prosopite
           query_caller = caller_locations
           connection = data[:connection]
           pool = connection&.pool
-          # graphql-ruby resolves the fields without a method of their own from the same
-          # frames, and in fibers with its Dataloader, where the call stack has no frames of
-          # the application. So the field is what tells where their queries ran.
-          field = GraphQL::Current.field if defined?(GraphQL::Current.field)
+          field = graphql_field
           # Queries on different databases (e.g. shards) can't be merged into one,
           # so they are kept under different location keys.
           location_key = stack_location_key((pool.db_config if pool.respond_to?(:db_config)), field, query_caller)
@@ -440,19 +437,20 @@ module Prosopite
       @subscribed = true
     end
 
-    # Records a query of another source than Active Record, e.g. Redis or an HTTP API, in
-    # the running scan. Like SQL queries, the ones with the same fingerprint run from the
-    # same call stack are N+1 queries, or with the same location_key when it's given, e.g.
-    # to group reads of the same key from different places. Returns the location key, or
-    # nil when the query isn't recorded, e.g. outside a scan.
-    def record_query(query, adapter:, location_key: nil, duration_ms: 0.0, call_stack: nil)
+    # Records a query of another source than Active Record, e.g. a cache, a search engine
+    # or an HTTP API, in the running scan. Like SQL queries, the ones with the same
+    # fingerprint run from the same call stack are N+1 queries. Returns whether the query
+    # was recorded, which it isn't outside a scan, during a pause or when it's ignored.
+    def record_query(query, adapter:, duration_ms: 0.0, call_stack: nil)
       state = scanning_state
-      return if state.nil? || ignore_query?(query)
+      return false if state.nil? || ignore_query?(query)
 
       call_stack ||= caller_locations(1)
-      location_key = location_key.nil? ? stack_location_key(adapter, nil, call_stack) : [adapter, location_key].hash
-      add_query(state, query, adapter, location_key, duration_ms, call_stack, field: nil, single_caller: false)
-      location_key
+      field = graphql_field
+      # Like the queries on different databases, the ones of different sources aren't merged
+      location_key = stack_location_key(adapter, field, call_stack)
+      add_query(state, query, adapter, location_key, duration_ms, call_stack, field: field, single_caller: false)
+      true
     end
 
     # Sets how the queries recorded with this adapter are fingerprinted, with a callable
@@ -462,19 +460,14 @@ module Prosopite
       @adapters[name] = { fingerprint: fingerprint, fixes: fixes }
     end
 
-    def unregister_adapter(name)
-      @adapters.delete(name)
-    end
-
-    # A hash of its own in which an extension keeps data for the running scan, under a
-    # namespace like its adapter name, emptied when the scan ends, or nil when no scan
-    # is running, e.g. during a pause
-    def scan_data(namespace)
-      state = scanning_state
-      state[:prosopite_scan_data][namespace] if state
-    end
-
     private
+
+    # graphql-ruby resolves the fields without a method of their own from the same frames,
+    # and in fibers with its Dataloader, where the call stack has no frames of the
+    # application. So the field is what tells where their queries ran.
+    def graphql_field
+      GraphQL::Current.field if defined?(GraphQL::Current.field)
+    end
 
     # Calculate the location key with as few allocations as possible
     def stack_location_key(group, field, call_stack)
@@ -565,7 +558,6 @@ module Prosopite
         prosopite_query_duration: Hash.new(0.0),
         prosopite_query_adapter: {},
         prosopite_query_field: {},
-        prosopite_scan_data: Hash.new { |h, k| h[k] = {} },
         prosopite_context: context,
         thread: Thread.current
       }
@@ -761,7 +753,6 @@ module Prosopite
       state[:prosopite_query_duration].clear
       state[:prosopite_query_adapter].clear
       state[:prosopite_query_field].clear
-      state[:prosopite_scan_data].clear
     end
   end
 end

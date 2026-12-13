@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- Add `Prosopite.record_query`, `Prosopite.register_adapter` and `Prosopite.scan_data`, for extensions that report the N+1 queries of other sources than Active Record
+- Add `Prosopite.record_query` and `Prosopite.register_adapter`, for extensions that report the N+1 queries of other sources than Active Record, e.g. a cache, a search engine or an HTTP API (#106)
 
 ## 2.5.1 (2026-12-13)
 

@@ -35,11 +35,21 @@ class TestGraphql < Minitest::Test
     field :name, String
   end
 
+  # A query of another source than Active Record, from the same frames for every type
+  module CachedTitle
+    def cached_title
+      Prosopite.record_query("GET title:#{object.id}", adapter: 'Cache')
+      'title'
+    end
+  end
+
   class PostType < GraphQL::Schema::Object
     implements Authored
+    include CachedTitle
 
     field :author, AuthorType
     field :author_name, String
+    field :cached_title, String
 
     def author_name
       object.author.name
@@ -48,8 +58,10 @@ class TestGraphql < Minitest::Test
 
   class CommentType < GraphQL::Schema::Object
     implements Authored
+    include CachedTitle
 
     field :author, AuthorType
+    field :cached_title, String
   end
 
   class QueryType < GraphQL::Schema::Object
@@ -209,6 +221,15 @@ class TestGraphql < Minitest::Test
       scan { schema.execute('{ posts { authorName } }') }
 
       assert YAML.safe_load(File.read(TODO_FILE)).first['location'].end_with?('test/test_graphql.rb'), name
+    end
+  end
+
+  def test_queries_of_other_sources_have_the_field
+    SCHEMAS.each do |name, schema|
+      notifications = n_plus_one_queries(schema, '{ posts { cachedTitle } comments { cachedTitle } }')
+
+      assert_equal ['Comment.cachedTitle', 'Post.cachedTitle'], notifications.map { |n| n[:graphql_field] }.sort, name
+      assert_equal [3, 3], notifications.map { |n| n[:queries].size }, name
     end
   end
 
