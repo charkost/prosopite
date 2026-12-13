@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 2.5.1 (2026-12-13)
 
 - Show the GraphQL field of N+1 queries with graphql-ruby 2.3.11+, e.g. `Post.author`, in notifications and as `:graphql_field` in structured ones. Fields resolved by graphql-ruby itself, in fibers with `GraphQL::Dataloader`, had an empty call stack and nothing to tell where the N+1 was (#107)
 - Report the N+1 queries of each GraphQL field on their own. Fields without a method of their own were one N+1 when they ran the same queries, e.g. `Post.author` and `Comment.author`, with a fix for only one of them
