@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 2.6.0 (2026-12-13)
 
 - Add `Prosopite.record_query` and `Prosopite.register_adapter`, for extensions that report the N+1 queries of other sources than Active Record, e.g. a cache, a search engine or an HTTP API (#106)
 - The N+1 queries of such sources have the name of their adapter in the message, as `:adapter` in structured notifications, and in the todo file. The ones of SQL queries are the same as before
