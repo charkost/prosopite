@@ -136,9 +136,11 @@ module Prosopite
         @callers = state[:prosopite_query_caller]
         @fields = state[:prosopite_query_field]
         @app_frame = app_frame
-        # In the order of their first query. A copy, as an ActionController::Live action may
-        # still be adding to them.
-        @keys = @holder.keys
+        recorded = state[:prosopite_query_recorded]
+        # In the order of their first query, without the queries that extensions record, which
+        # load no records. A copy, as an ActionController::Live action may still be adding to
+        # them.
+        @keys = @holder.keys.reject { |key| recorded.key?(key) }
         @positions = @keys.each_with_index.to_h
         @found = {}
       end

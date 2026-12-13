@@ -409,20 +409,26 @@ end
 Prosopite.register_adapter(
   'Products API',
   fingerprint: ->(query) { query.gsub(/\d+/, '?') },
-  fixes: ->(query) { ['Fetch the products together, with GET /products?ids=...'] }
+  fixes: ->(queries) { ["Fetch the #{queries.size} products together, with GET /products?ids=..."] }
 )
 ```
 
-`Prosopite.record_query` takes:
+`Prosopite.record_query` takes the query, as a string of text, and:
 
-| Option         | Default      | Description                                                      |
-| -------------- | ------------ | ---------------------------------------------------------------- |
-| `adapter:`     | required     | The name of the source, which selects its fingerprint and fixes  |
-| `duration_ms:` | `0.0`        | How long the query took                                          |
-| `call_stack:`  | the caller's | The call stack of the query, as `Thread::Backtrace::Location`s   |
+| Option         | Default      | Description                                                                |
+| -------------- | ------------ | -------------------------------------------------------------------------- |
+| `adapter:`     | required     | The name of the adapter of the queries, for their fingerprint and fixes    |
+| `duration_ms:` | `0.0`        | How long the query took, which `Prosopite.min_duration_ms` compares        |
+| `call_stack:`  | the caller's | The call stack of the query, as `Thread::Backtrace::Location`s             |
 
 It respects pauses, `ignore_queries` and `ignore_location_paths`, and returns whether the query was recorded, which it
-isn't e.g. outside a scan. Without a registered adapter, the queries get the fingerprint of SQL queries.
+isn't e.g. outside a scan. The N+1 queries have the name of the adapter as `:adapter` in
+[structured notifications](#structured-notifications).
+
+`Prosopite.register_adapter` takes the name, a `fingerprint:` callable that takes a query, and optionally a `fixes:`
+callable that takes the queries of an N+1 and returns the fixes to suggest. Without a registered adapter, the queries
+get a fingerprint that replaces their numbers and quoted strings, and no fixes. Adapters are apart from the ones of
+databases, so their names can be the same.
 
 ## Reports
 
@@ -472,14 +478,15 @@ whether a logger is configured or not, with these keys:
 
 | Key            | Value                                                      |
 | -------------- | ---------------------------------------------------------- |
-| `:queries`     | The SQL queries of the N+1                                 |
+| `:queries`     | The queries of the N+1                                     |
 | `:call_stack`  | The call stack, cleaned with `Prosopite.backtrace_cleaner` |
 | `:duration_ms` | The total time of the queries in milliseconds              |
 | `:fixes`       | Suggested fixes, see [Fix suggestions](#fix-suggestions)   |
 | `:fingerprint` | The fingerprint of the queries                             |
 | `:context`     | The context passed to `Prosopite.scan`, if any             |
 
-The N+1 queries of [GraphQL](#graphql) fields also have `:graphql_field`, e.g. `Post.author`.
+The N+1 queries of [GraphQL](#graphql) fields also have `:graphql_field`, e.g. `Post.author`, and the ones of
+[other sources](#other-sources-of-queries) `:adapter`.
 
 For example, to log them as JSON for Datadog, the ELK stack or similar:
 

@@ -234,11 +234,19 @@ module Prosopite
         by_adapter[adapter] = Hash.new { |by_query, query| by_query[query] = fingerprint_query(query, adapter) }
       end
 
+      recorded_fingerprints = Hash.new do |by_adapter, adapter|
+        by_adapter[adapter] = Hash.new { |by_query, query| by_query[query] = recorded_fingerprint(query, adapter) }
+      end
+
       # A copy, as an ActionController::Live action may still be running queries
       state[:prosopite_query_counter].dup.each do |location_key, count|
         if count >= @min_n_queries
           db_adapter = state[:prosopite_query_adapter][location_key]
+          recorded_adapter = state[:prosopite_query_recorded][location_key]
           fingerprints = state[:prosopite_query_holder][location_key].group_by do |q|
+            # The fingerprint of an extension raises its own errors
+            next recorded_fingerprints[recorded_adapter][q] if recorded_adapter
+
             begin
               fingerprints_by_adapter[db_adapter][q]
             rescue
@@ -250,7 +258,8 @@ module Prosopite
 
           next unless queries.any?
 
-          kaller = state[:prosopite_query_caller][location_key].map(&:to_s)
+          # No call stack for single queries whose one isn't kept, with min_n_queries below 2
+          kaller = Array(state[:prosopite_query_caller][location_key]).map(&:to_s)
           allow_list ||= patterns_regexp(@allow_stack_paths + DEFAULT_ALLOW_LIST)
           is_allowed = kaller.any? { |f| f.match?(allow_list) }
           is_focused = @focus_stack_paths.empty? ||
@@ -261,7 +270,7 @@ module Prosopite
             queries.each do |fingerprint, q|
               tc[:prosopite_notifications][q] = {
                 kaller: kaller, duration_ms: duration_ms, fingerprint: fingerprint, location_key: location_key,
-                field: state[:prosopite_query_field][location_key], adapter: db_adapter
+                field: state[:prosopite_query_field][location_key], adapter: recorded_adapter
               }
             end
           end
@@ -429,8 +438,8 @@ module Prosopite
           # Queries on different databases (e.g. shards) can't be merged into one,
           # so they are kept under different location keys.
           location_key = stack_location_key((pool.db_config if pool.respond_to?(:db_config)), field, query_caller)
-          add_query(state, sql, connection&.adapter_name, location_key, (finish - start) * 1000, query_caller,
-                    field: field, single_caller: true)
+          state[:prosopite_query_adapter][location_key] ||= connection&.adapter_name
+          add_query(state, sql, location_key, (finish - start) * 1000, query_caller, field, single_caller: true)
         end
       end
 
@@ -438,26 +447,39 @@ module Prosopite
     end
 
     # Records a query of another source than Active Record, e.g. a cache, a search engine
-    # or an HTTP API, in the running scan. Like SQL queries, the ones with the same
-    # fingerprint run from the same call stack are N+1 queries. Returns whether the query
-    # was recorded, which it isn't outside a scan, during a pause or when it's ignored.
+    # or an HTTP API, in the running scan, with the name of an adapter for such queries.
+    # Like SQL queries, the ones with the same fingerprint run from the same call stack
+    # are N+1 queries. Returns whether the query was recorded, which it isn't outside a
+    # scan, during a pause or when it's ignored.
     def record_query(query, adapter:, duration_ms: 0.0, call_stack: nil)
+      unless query.is_a?(String) && adapter.is_a?(String)
+        raise ArgumentError, "The query and the adapter must be strings, not #{query.class} and #{adapter.class}"
+      end
+
       state = scanning_state
       return false if state.nil? || ignore_query?(query)
 
       call_stack ||= caller_locations(1)
       field = graphql_field
-      # Like the queries on different databases, the ones of different sources aren't merged
+      # Like the queries on different databases, the ones of different adapters aren't merged
       location_key = stack_location_key(adapter, field, call_stack)
-      add_query(state, query, adapter, location_key, duration_ms, call_stack, field: field, single_caller: false)
+      # Apart from the adapters of databases, whose names an adapter can have
+      state[:prosopite_query_recorded][location_key] ||= adapter
+      add_query(state, query, location_key, duration_ms, call_stack, field, single_caller: false)
       true
     end
 
-    # Sets how the queries recorded with this adapter are fingerprinted, with a callable
-    # that takes a query, and optionally the fixes suggested for their N+1 queries, with
-    # a callable that takes the first query of an N+1 and returns an array of strings
+    # Sets how the queries recorded with the adapter of this name are fingerprinted, with a
+    # callable that takes a query, and optionally the fixes suggested for their N+1 queries,
+    # with a callable that takes the queries of an N+1 and returns an array of strings.
+    # Without one, they get the fingerprint that replaces numbers and quoted strings.
     def register_adapter(name, fingerprint:, fixes: nil)
-      @adapters[name] = { fingerprint: fingerprint, fixes: fixes }
+      unless name.is_a?(String) && fingerprint.respond_to?(:call) && (fixes.nil? || fixes.respond_to?(:call))
+        raise ArgumentError, 'An adapter has a string for its name, and callables for its fingerprint and fixes'
+      end
+
+      @adapters[name] = { fingerprint: fingerprint, fixes: fixes }.freeze
+      nil
     end
 
     private
@@ -487,11 +509,10 @@ module Prosopite
 
     # The call stacks of single SQL queries are kept for fix suggestions, the ones of
     # other single queries aren't, so that they don't take their place
-    def add_query(state, query, adapter, location_key, duration_ms, call_stack, field:, single_caller:)
+    def add_query(state, query, location_key, duration_ms, call_stack, field, single_caller:)
       counter = state[:prosopite_query_counter]
       state[:prosopite_query_holder][location_key] << query
       state[:prosopite_query_duration][location_key] += duration_ms
-      state[:prosopite_query_adapter][location_key] ||= adapter
       state[:prosopite_query_field][location_key] ||= field if field
 
       # Store the call stack before the count reaches 2, since an ActionController::Live
@@ -557,6 +578,7 @@ module Prosopite
         prosopite_query_caller: {},
         prosopite_query_duration: Hash.new(0.0),
         prosopite_query_adapter: {},
+        prosopite_query_recorded: {},
         prosopite_query_field: {},
         prosopite_context: context,
         thread: Thread.current
@@ -574,12 +596,14 @@ module Prosopite
           queries: queries,
           call_stack: backtrace_cleaner.clean(info[:kaller]),
           duration_ms: info[:duration_ms],
-          fixes: fixes(queries.first, info[:location_key], info[:adapter], loads),
+          fixes: fixes(queries, info[:location_key], info[:adapter], loads),
           fingerprint: info[:fingerprint],
           context: state[:prosopite_context]
         }
         # Only for the N+1 queries of GraphQL fields, with graphql-ruby
         notification[:graphql_field] = info[:field].path if info[:field]
+        # Only for the N+1 queries that extensions record
+        notification[:adapter] = info[:adapter] if info[:adapter]
         notification
       end
     end
@@ -598,14 +622,14 @@ module Prosopite
     end
 
     # Computed for the N+1 queries left after the filters, as they take some time
-    def fixes(query, location_key, adapter, loads)
+    def fixes(queries, location_key, adapter, loads)
       return [] unless loads && location_key
+      # The queries that extensions record get the fixes of their adapter, not the ones for SQL
+      return Array(@adapters.dig(adapter, :fixes)&.call(queries)).map(&:to_s) if adapter
 
-      if (registered = @adapters[adapter])
-        return registered[:fixes] ? registered[:fixes].call(query) : []
+      Fixes.for(queries.first, loop_table: loads.loop_table(location_key)) do |model|
+        loads.at(location_key, model.table_name)
       end
-
-      Fixes.for(query, loop_table: loads.loop_table(location_key)) { |model| loads.at(location_key, model.table_name) }
     rescue StandardError
       # A suggestion must never keep an N+1 from being reported
       []
@@ -733,13 +757,18 @@ module Prosopite
 
     # Extensions may override fingerprint(query) without the adapter, as before 2.3.0
     def fingerprint_query(query, db_adapter)
-      if (adapter = @adapters[db_adapter])
-        adapter[:fingerprint].call(query)
-      elsif db_adapter && method(:fingerprint).arity != 1
+      if db_adapter && method(:fingerprint).arity != 1
         fingerprint(query, db_adapter)
       else
         fingerprint(query)
       end
+    end
+
+    # The fingerprint of a query that an extension recorded: of its adapter, or the one that
+    # replaces numbers and quoted strings. Not of a database, whatever the name of the adapter.
+    def recorded_fingerprint(query, adapter)
+      registered = @adapters[adapter]
+      registered ? registered[:fingerprint].call(query).to_s : mysql_fingerprint(query, ansi_quotes: true)
     end
 
     # Fibers and threads that inherited the state, like threads created during
@@ -752,6 +781,7 @@ module Prosopite
       state[:prosopite_query_caller].clear
       state[:prosopite_query_duration].clear
       state[:prosopite_query_adapter].clear
+      state[:prosopite_query_recorded].clear
       state[:prosopite_query_field].clear
     end
   end
