@@ -400,7 +400,7 @@ queries:
 ```ruby
 Prosopite.register_adapter(
   'Products API',
-  # The query without what changes between the queries of an N+1
+  # The query without what changes between the queries of an N+1, or nil for one that is of none
   fingerprint: ->(query) { query.gsub(/\d+/, '?') },
   # Optional: the fixes to suggest for the queries of an N+1
   fixes: ->(queries) { ["Fetch the #{queries.size} products together, with GET /products?ids=..."] }
@@ -429,13 +429,13 @@ Call stack:
 
 `Prosopite.record_query` takes the query, a string, and:
 
-| Option         | Default  | Description                                                                  |
-| -------------- | -------- | ---------------------------------------------------------------------------- |
-| `adapter:`     | required | The name of a registered adapter, for the fingerprint and fixes of the query |
-| `duration_ms:` | `0.0`    | How long the query took, which `Prosopite.min_duration_ms` compares          |
+| Option         | Default  | Description                                                                   |
+| -------------- | -------- | ----------------------------------------------------------------------------- |
+| `adapter:`     | required | The name of a registered adapter, for the fingerprint and fixes of the query  |
+| `duration_ms:` | `0.0`    | How long the query took, a number, which `Prosopite.min_duration_ms` compares |
 
 It respects pauses, `ignore_queries` and `ignore_location_paths`, and returns whether the query was recorded, which it
-isn't e.g. outside a scan. Queries that aren't valid text, like the binary keys of a cache, are recorded with their
+isn't e.g. outside a scan. Queries that aren't valid UTF-8, like the binary keys of a cache, are recorded with their
 invalid bytes replaced.
 
 The N+1 queries have the name of their adapter as `:adapter` in
