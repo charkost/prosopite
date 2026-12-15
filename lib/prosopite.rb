@@ -289,7 +289,7 @@ module Prosopite
       if db_adapter.match?(/mysql|trilogy/i)
         mysql_fingerprint(query)
       elsif db_adapter.match?(/postg/i) && pg_query?
-        PgQuery.fingerprint(query)
+        pg_query_fingerprint(query)
       else
         # SQLite, Oracle, PostgreSQL without pg_query etc. use double quotes for identifiers, not strings
         mysql_fingerprint(query, ansi_quotes: true)
@@ -563,6 +563,18 @@ module Prosopite
         rescue LoadError
           false
         end
+    end
+
+    # pg_query 18 fingerprints the alias of a table instead of its name, and leaves out its
+    # schema, like the query ids of PostgreSQL 18. Then the same query under other aliases
+    # isn't one N+1, and queries of other tables under one alias are, so tables keep the
+    # fingerprints of earlier versions, which todo files have too
+    def pg_query_fingerprint(query)
+      if defined?(PgQuery::FINGERPRINT_RANGEVAR_PG17_COMPAT)
+        PgQuery.fingerprint(query, opts: PgQuery::FINGERPRINT_RANGEVAR_PG17_COMPAT)
+      else
+        PgQuery.fingerprint(query)
+      end
     end
 
     # true for log/prosopite.log, or a path, or a logger
