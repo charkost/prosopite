@@ -3,6 +3,7 @@ require 'set'
 require 'yaml'
 require 'prosopite/version'
 require 'prosopite/fixes'
+require 'prosopite/todo_query'
 
 module Prosopite
   DEFAULT_ALLOW_LIST = [
@@ -21,11 +22,6 @@ module Prosopite
     # Known N+1 queries, which Prosopite ignores until they're fixed. Remove the entries of
     # the ones you fix, or delete this file and record it again with Prosopite.record_todo.
   YAML
-
-  # What tells the entries of the todo file apart. Only the N+1 queries that extensions
-  # record have an adapter.
-  TODO_KEYS = %w[fingerprint location adapter].freeze
-  private_constant :TODO_KEYS
 
   class NPlusOneQueriesError < StandardError; end
 
@@ -721,16 +717,20 @@ module Prosopite
 
     # Ignores the N+1 queries in the todo file, or records them to it
     def apply_todo
+      adapters = Thread.current[:prosopite_state][:prosopite_query_adapter]
       tc[:prosopite_notifications].reject! do |queries, info|
-        entry = { 'fingerprint' => info[:fingerprint], 'location' => todo_location(info[:kaller], info[:field]) }
+        location = todo_location(info[:kaller], info[:field])
+        entry = { 'fingerprint' => info[:fingerprint], 'location' => location }
         entry['adapter'] = info[:adapter] if info[:adapter]
+        entry['query'] = queries.first
+        db_adapter = adapters[info[:location_key]]
 
         if @record_todo
           # Once per process, as each entry rewrites the file
-          add_todo_entry(entry.merge('query' => queries.first)) if @todo_recorded.add?(entry.values_at(*TODO_KEYS))
+          add_todo_entry(entry, db_adapter) if @todo_recorded.add?([location, info[:adapter], info[:fingerprint]])
           true
         else
-          todo_entries.include?(entry.values_at(*TODO_KEYS))
+          todo_match?(todo_entries, entry, db_adapter)
         end
       end
     end
@@ -743,19 +743,47 @@ module Prosopite
     end
 
     def todo_entries
-      @todo_entries ||= read_todo_entries(@todo_file).map { |entry| entry.values_at(*TODO_KEYS) }.to_set
+      @todo_entries ||= begin
+        entries = YAML.safe_load(File.read(@todo_file)) if File.exist?(@todo_file)
+        index_todo_entries(entries || [])
+      end
     end
 
-    def read_todo_entries(path)
-      File.exist?(path) ? YAML.safe_load(File.read(path)) || [] : []
+    def index_todo_entries(entries)
+      entries.group_by { |e| [e['location'], e['adapter']] }.transform_values do |group|
+        group.to_h { |e| [e['fingerprint'], e] }
+      end
+    end
+
+    def todo_match?(index, entry, db_adapter)
+      queries = index[[entry['location'], entry['adapter']]]
+      return false unless queries
+      return true if queries.key?(entry['fingerprint'])
+      return false if entry['adapter']
+
+      query = TodoQuery.parse(entry['query'], db_adapter)
+      return false unless query && query.enumerated?
+
+      queries.any? do |fingerprint, recorded|
+        next if recorded['enumerated'] == false
+
+        sql = query.with_recorded_columns(recorded)
+        sql && fingerprint_query(sql, db_adapter) == fingerprint
+      end
     end
 
     # Merges the entry into the file, under a lock, as parallel test processes record together
-    def add_todo_entry(entry)
+    def add_todo_entry(entry, db_adapter)
+      # Remember partial selects, so they can't later hide a full model load.
+      query = TodoQuery.parse(entry['query'], db_adapter) unless entry['adapter']
+      entry['enumerated'] = query.enumerated? if query
+
       File.open(@todo_file, File::RDWR | File::CREAT, 0o644) do |file|
         file.flock(File::LOCK_EX)
         entries = YAML.safe_load(file.read) || []
-        next if entries.any? { |e| e.values_at(*TODO_KEYS) == entry.values_at(*TODO_KEYS) }
+        # Another process may already have written this entry.
+        @todo_entries = nil
+        next if todo_match?(index_todo_entries(entries), entry, db_adapter)
 
         entries << entry
         entries.sort_by! { |e| [e['location'].to_s, e['fingerprint'].to_s, e['adapter'].to_s] }

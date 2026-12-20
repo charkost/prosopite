@@ -265,6 +265,10 @@ class TestQuerySources < Minitest::Test
 
     # Both, in the same order whichever is recorded first
     assert_equal %w[Cache Search], YAML.safe_load(File.read(todo_file)).map { |e| e['adapter'] }
+
+    Prosopite.record_todo = false
+    assert_equal [], scan { 2.times { Prosopite.record_query('GET user:2', adapter: 'Cache') } }
+    assert_equal 1, scan { 2.times { Prosopite.record_query('GET product:2', adapter: 'Cache') } }.size
   ensure
     Prosopite.todo_file = nil
     Prosopite.record_todo = nil

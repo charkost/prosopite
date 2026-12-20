@@ -206,6 +206,17 @@ end
 Entries match by query and file, or [GraphQL field](#graphql), so remove the ones of the N+1 queries you fix, or
 delete the file and record it again. The assertions above don't use the todo file.
 
+When Active Record lists a model's columns in the outer `SELECT` (`enumerate_columns_in_select_statements`,
+`ignored_columns` or `eager_load`), adding a column to that list keeps the entry working. Prosopite uses the
+saved `query` to check which columns were added. Conditions, joins, custom expressions and subqueries,
+including `WITH` clauses, still have to match the recorded fingerprint.
+
+Older entries lack the `enumerated` flag that distinguishes a model load from a partial select. For these entries
+Prosopite accepts appended columns and additions to eager loads. If an old explicit select lists the first
+columns of the table in order, e.g. just `id`, it can look like an earlier model load. Delete and re-record
+such entries to keep them distinct. A select that names every column in the same order as the model load
+produces identical SQL, so Prosopite treats both alike.
+
 ### Jobs
 
 The Sidekiq middleware, for Sidekiq 6.5+, scans every job, with its class, ID and queue as context:
@@ -447,6 +458,20 @@ databases, so their names can be the same, and registering a name again replaces
 As for SQL queries, the place of an N+1 in the todo file and the GitHub annotations is the first frame of your app
 in its call stack. With a wrapper in your app, like the one above, that is the wrapper for all the code that calls
 it. To have its callers as the places instead, silence the file of the wrapper in `Prosopite.backtrace_cleaner`.
+
+For example, a Redis wrapper can report reads of user profiles from a loop. Register the adapter once and
+record the key pattern in the wrapper, leaving the cached data out of reports.
+
+```ruby
+Prosopite.register_adapter('Redis', fingerprint: ->(query) { query.sub(/\AGET user:\d+\z/, 'GET user:?') })
+
+def user_profile(redis, id)
+  key = "user:#{id}"
+  profile = redis.get(key)
+  Prosopite.record_query("GET #{key}", adapter: 'Redis')
+  profile
+end
+```
 
 ## Reports
 

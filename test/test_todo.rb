@@ -54,11 +54,19 @@ class TestTodo < Minitest::Test
     Prosopite.record_todo = true
     scan { legs_n_plus_one }
 
-    # A new process, whose N+1 is already in the file
+    # A process that read an empty file before the other one recorded the N+1
+    saved = File.read(TODO_FILE)
+    File.write(TODO_FILE, '')
     Prosopite.todo_file = TODO_FILE
+    Prosopite.record_todo = false
+    assert_raises(Prosopite::NPlusOneQueriesError) { scan { legs_n_plus_one } }
+    File.write(TODO_FILE, saved)
+    Prosopite.record_todo = true
     scan { legs_n_plus_one }
 
     assert_equal 1, YAML.safe_load(File.read(TODO_FILE)).size
+    Prosopite.record_todo = false
+    assert_equal [], scan { legs_n_plus_one }
   end
 
   def test_ignore_todo
@@ -68,6 +76,58 @@ class TestTodo < Minitest::Test
 
     assert_equal [], scan { legs_n_plus_one }
     assert_raises(Prosopite::NPlusOneQueriesError) { scan { chairs_n_plus_one } }
+  end
+
+  def test_enumerated_columns_after_adding_a_column
+    skip 'Enumerating columns needs Rails 7+' unless ActiveRecord::Base.respond_to?(:enumerate_columns_in_select_statements)
+
+    enumerate = ActiveRecord::Base.enumerate_columns_in_select_statements
+    ActiveRecord::Base.enumerate_columns_in_select_statements = true
+    Chair.reset_column_information
+    Prosopite.record_todo = true
+    scan { chairs_n_plus_one }
+    assert_includes YAML.safe_load(File.read(TODO_FILE)).first['query'], '"chairs"."name"'
+    Prosopite.record_todo = false
+    assert_equal [], scan { chairs_n_plus_one }
+
+    with_new_chair_column do
+      assert_equal [], scan { chairs_n_plus_one }
+
+      Prosopite.todo_file = TODO_FILE
+      Prosopite.record_todo = true
+      scan { chairs_n_plus_one }
+      assert_equal 1, YAML.safe_load(File.read(TODO_FILE)).size
+    end
+  ensure
+    ActiveRecord::Base.enumerate_columns_in_select_statements = enumerate unless enumerate.nil?
+    Chair.reset_column_information
+  end
+
+  def test_eager_load_with_a_custom_select_after_adding_a_column
+    expression = "COALESCE(chairs.name, 'hello FROM space', (SELECT COUNT(*) FROM legs))"
+    Prosopite.record_todo = true
+    scan { eager_load_chairs(expression) }
+    Prosopite.record_todo = false
+
+    with_new_chair_column do
+      assert_equal [], scan { eager_load_chairs(expression) }
+      assert_raises(Prosopite::NPlusOneQueriesError) { scan { eager_load_chairs('UPPER(chairs.name)') } }
+    end
+  end
+
+  def test_ignored_columns_after_adding_a_column
+    model = Class.new(Chair)
+    model.ignored_columns = ['name']
+    load_chairs = -> { Leg.last(2).each { |leg| model.optimizer_hints('hint').where(id: leg.chair_id).to_a } }
+    Prosopite.record_todo = true
+    scan(&load_chairs)
+    Prosopite.record_todo = false
+
+    with_new_chair_column('odd"name') do
+      model.reset_column_information
+      assert_equal [], scan(&load_chairs)
+      assert_equal 1, Prosopite.n_plus_one_queries(&load_chairs).size
+    end
   end
 
   def test_todo_file_that_does_not_exist
@@ -114,5 +174,22 @@ class TestTodo < Minitest::Test
 
   def chairs_n_plus_one
     Leg.last(20).each(&:chair)
+  end
+
+  def with_new_chair_column(name = :color)
+    Chair.transaction do
+      Chair.connection.add_column :chairs, name, :string
+      Chair.reset_column_information
+      yield
+      raise ActiveRecord::Rollback
+    end
+  ensure
+    Chair.reset_column_information
+  end
+
+  def eager_load_chairs(expression)
+    Leg.last(2).each do |leg|
+      Leg.eager_load(:chair).select(:chair_id, "#{expression} AS label").find(leg.id)
+    end
   end
 end
